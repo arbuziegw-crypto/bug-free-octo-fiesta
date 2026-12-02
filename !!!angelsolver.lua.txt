@@ -1,0 +1,2235 @@
+local CFG = {
+    enabled = true,
+    hz = 32,
+    low_impact = true,
+    keep_target = 0.6,
+    angle_eps = 3.0,
+    baim_after = 3,
+    safe_on_miss = true,
+    pitch_fix = true,
+    max_dist = 0,
+    good_memory = 5.0,
+    ban_time = 2.5,
+    occ_fix = true,
+    occ_hold = 0.8,
+    aa_on = true,
+    aa_break_lc = true,
+    aa_lean = true,
+    yaw_spin = false,
+    spin_speed = 30,
+    spin_random = 60,
+    fast_flip = false,
+    rand_desync = false,
+    lean_flip = false,
+    yaw_jitter = false,
+    jitter_range = 45,
+    jitter_random = true,
+    jitter_fix = true,
+    extended_angles = true,
+    extended_after = 2,
+    teleport_fix = true,
+    teleport_hold = 0.5,
+    force_shoot_enabled = false,
+    indicators_enabled = true,
+    clantag_on = true
+}
+
+local INSTANCE_ID = tostring(os.clock()) .. "_" .. tostring(math.random(1, 1000000000))
+_G.__angelsolver_instance = INSTANCE_ID
+
+local function is_current_instance()
+    return _G.__angelsolver_instance == INSTANCE_ID
+end
+
+local function clamp(v, lo, hi)
+    return v < lo and lo or (v > hi and hi or v)
+end
+
+local function n180(a)
+    return ((a + 180) % 360) - 180
+end
+
+local function sgn(v)
+    return v >= 0 and 1 or -1
+end
+
+local TrashTalk = {
+    enabled = false,
+    messages = {
+        "Angelsolver on top",
+        "get good get Angelsolver",
+        "AngelsTouch lua better than your resolver",
+        "ez for Angelsolver lua",
+        "1",
+        "sit down bot Angelsolver owned u ",
+        "gg ez",
+        "resolved by Angelsolver",
+        "h$",
+        "Angelsolver is on top as always",
+        "lol",
+        "ur a free kill for Angelsolver",
+        "Angelsolver lua carry",
+        "get Angelsolver lua"
+    }
+}
+
+local function trash_say()
+    local msgs = TrashTalk.messages
+
+    local msg = msgs[math.random(1, #msgs)]
+
+    local senders = {
+        function()
+            return chat.say(msg)
+        end,
+        function()
+            return client.chat(msg)
+        end,
+        function()
+            return chat.send(msg)
+        end
+    }
+    for i = 1, #senders do
+        local ok, res = pcall(senders[i])
+        if ok and res ~= false then
+            return true
+        end
+    end
+    return false
+end
+
+local BRUTE = {58, -58, 86, -86, 29, -29, 0, 45, -45, 70, -70}
+
+local EXT_BRUTE = {105, -105, 125, -125, 150, -150, 175, -175, 180}
+
+local EXT_LIMIT = 86
+
+local function key_of(p)
+    if not p then
+        return nil
+    end
+
+    local fn = entity.get_player_slot
+    if type(fn) == "function" then
+        local ok, slot = pcall(fn, p)
+        if ok and slot ~= nil then
+            return slot
+        end
+    end
+    return p
+end
+
+local JITTER_WINDOW_TICKS = 64
+
+local JITTER_MAX_SAMPLES = 96
+
+local JITTER_DEADZONE = 4
+
+local JITTER_MIN_FLIPS = 3
+
+local JITTER_STALE_TICKS = 24
+
+local JITTER_LEAD = 2
+
+local function new_jitter_state()
+    return {
+        ht = {},
+        hw = {},
+        head = 1,
+        flip_ts = {},
+        ints = {},
+        jittering = false,
+        regular = false,
+        flips = 0,
+        cur_sign = 0,
+        last_flip_t = -1,
+        half = 2,
+        mean_pos = 0,
+        mean_neg = 0,
+        pred_side = 0,
+        side_hit = {},
+        side_bans = {[1] = {}, [-1] = {}}
+    }
+end
+
+local function jitter_push(js, tick, tw)
+    local ht, hw = js.ht, js.hw
+
+    local n = #ht + 1
+    ht[n] = tick
+    hw[n] = tw
+
+    local head = js.head
+    while head <= n and tick - ht[head] > JITTER_WINDOW_TICKS do
+        head = head + 1
+    end
+    while n - head + 1 > JITTER_MAX_SAMPLES do
+        head = head + 1
+    end
+    if head > 1 and (head > 64 or head * 2 > n) then
+        local m = n - head + 1
+        for i = 1, m do
+            ht[i] = ht[i + head - 1]
+            hw[i] = hw[i + head - 1]
+        end
+        for i = m + 1, n do
+            ht[i] = nil
+            hw[i] = nil
+        end
+        head = 1
+    end
+    js.head = head
+end
+
+local function jitter_analyse(js, tick)
+    local ht, hw = js.ht, js.hw
+
+    local first, last = js.head, #ht
+
+    local n = last - first + 1
+    js.jittering = false
+    js.regular = false
+    if n < 5 then
+        return
+    end
+
+    local flip_ts, ints = js.flip_ts, js.ints
+
+    local nf, ni = 0, 0
+
+    local last_sign, last_flip_t = 0, -1
+
+    local sp, np, sn, nn = 0, 0, 0, 0
+    for i = first, last do
+        local tw = hw[i]
+        local s = (tw > JITTER_DEADZONE) and 1 or (tw < -JITTER_DEADZONE and -1 or 0)
+        if s ~= 0 then
+            if s > 0 then
+                sp = sp + tw
+                np = np + 1
+            else
+                sn = sn + tw
+                nn = nn + 1
+            end
+            if last_sign ~= 0 and s ~= last_sign then
+                nf = nf + 1
+                flip_ts[nf] = ht[i]
+                last_flip_t = ht[i]
+            end
+            last_sign = s
+        end
+    end
+    js.flips = nf
+    js.cur_sign = last_sign
+    js.last_flip_t = last_flip_t
+    js.mean_pos = np > 0 and sp / np or 0
+    js.mean_neg = nn > 0 and sn / nn or 0
+    if nf < JITTER_MIN_FLIPS or np == 0 or nn == 0 then
+        return
+    end
+    if tick - last_flip_t > JITTER_STALE_TICKS then
+        return
+    end
+
+    local total, cnt = 0, 0
+    for i = 2, nf do
+        local d = flip_ts[i] - flip_ts[i - 1]
+        ni = ni + 1
+        ints[ni] = d
+        total = total + d
+        cnt = cnt + 1
+    end
+
+    local mean = total / cnt
+
+    local var = 0
+    for i = 1, ni do
+        var = var + (ints[i] - mean) ^ 2
+    end
+
+    local std = math.sqrt(var / cnt)
+    js.half = math.max(1, math.floor(mean + 0.5))
+    js.regular = std <= math.max(1.0, mean * 0.35)
+    js.jittering = true
+end
+
+local function jitter_predict(js, tick)
+    if not (js.jittering and js.regular) or js.cur_sign == 0 then
+        return nil
+    end
+
+    local steps = math.floor((tick + JITTER_LEAD - js.last_flip_t) / js.half)
+    return (steps % 2 == 0) and js.cur_sign or -js.cur_sign
+end
+
+local function side_banned(js, side, off, now)
+    local bans = js.side_bans[side]
+    if not bans then
+        return false
+    end
+    for b, expiry in pairs(bans) do
+        if expiry <= now then
+            bans[b] = nil
+        elseif math.abs(n180(b - off)) < 14 then
+            return true
+        end
+    end
+    return false
+end
+
+local S = {}
+
+local function get_state(key)
+    local st = S[key]
+    if not st then
+        st = {
+            misses = 0,
+            hits = 0,
+            streak = 0,
+            side = 1,
+            last_eye = nil,
+            last_dir = 0,
+            last_dir_t = 0,
+            jitter_until = -1,
+            off = 0,
+            shot_off = 0,
+            shot_side = 0,
+            good = nil,
+            good_t = 0,
+            brute = 1,
+            bans = {},
+            seen = false,
+            applied = {},
+            occl_until = -1,
+            occl_count = 0,
+            last_pos = nil,
+            last_pos_t = nil,
+            tele_until = -1,
+            tele_count = 0,
+            jit = new_jitter_state(),
+            last_twist = 0,
+            last_twist_t = -1
+        }
+        S[key] = st
+    end
+    return st
+end
+
+local function p_bool(e, st, key, field, value)
+    if st.applied[field] ~= value then
+        st.applied[field] = value
+        pcall(plist.set, e, key, value)
+    end
+end
+
+local function p_num(e, st, key, field, value, eps)
+    local prev = st.applied[field]
+    if prev == nil or math.abs(prev - value) > (eps or 0.5) then
+        st.applied[field] = value
+        pcall(plist.set, e, key, value)
+    end
+end
+
+local function p_str(e, st, key, field, value)
+    if st.applied[field] ~= value then
+        st.applied[field] = value
+        pcall(plist.set, e, key, value)
+    end
+end
+
+local function clear_target(e, st)
+    for _ in pairs(st.applied) do
+        pcall(plist.reset, e)
+        st.applied = {}
+        break
+    end
+end
+
+local CAND, CN = {}, 0
+
+local function cand(o)
+    o = clamp(math.floor(n180(o) + 0.5), -86, 86)
+    for i = 1, CN do
+        if math.abs(CAND[i] - o) < 3 then
+            return
+        end
+    end
+    CN = CN + 1
+    CAND[CN] = o
+end
+
+local function is_banned(st, off, now)
+    for b, expiry in pairs(st.bans) do
+        if expiry <= now then
+            st.bans[b] = nil
+        elseif math.abs(n180(b - off)) < 14 then
+            return true
+        end
+    end
+    return false
+end
+
+local jit_ladder = {}
+
+local function jitter_choose(st, now, tick)
+    local js = st.jit
+    js.pred_side = 0
+    if not js.jittering then
+        return nil, false
+    end
+
+    local fresh = CFG.good_memory * 2
+
+    local function side_off(sd)
+        local m = (sd > 0) and js.mean_pos or js.mean_neg
+
+        local o = clamp(math.floor(n180(-m) + 0.5), -86, 86)
+        if math.abs(o) < 10 then
+            o = -sd * 58
+        end
+        return o
+    end
+
+    local function try_side(sd)
+        local hit = js.side_hit[sd]
+        if hit and now - hit.t < fresh and not side_banned(js, sd, hit.off, now) then
+            return hit.off
+        end
+
+        local base = side_off(sd)
+
+        local sg = sgn(base)
+        jit_ladder[1], jit_ladder[2], jit_ladder[3] = base, sg * 58, sg * 86
+        jit_ladder[4], jit_ladder[5], jit_ladder[6] = sg * 29, sg * 45, sg * 70
+        for i = 1, 6 do
+            local o = clamp(math.floor(n180(jit_ladder[i]) + 0.5), -86, 86)
+            if not side_banned(js, sd, o, now) then
+                return o
+            end
+        end
+        js.side_bans[sd] = {}
+        return base
+    end
+
+    local side = jitter_predict(js, tick)
+    if side ~= nil then
+        js.pred_side = side
+        return try_side(side), st.misses >= 2
+    end
+
+    local best
+    for _, sd in ipairs({1, -1}) do
+        local h = js.side_hit[sd]
+        if h and now - h.t < fresh and (not best or h.t > best.t) then
+            best = h
+            js.pred_side = sd
+        end
+    end
+    if best and not side_banned(js, js.pred_side, best.off, now) then
+        return best.off, true
+    end
+
+    local sd = (st.misses % 2 == 0) and 1 or -1
+    js.pred_side = sd
+    return try_side(sd), true
+end
+
+local TELEPORT_MARGIN = 8
+
+local TELEPORT_MAX_HOLD = 1.5
+
+local function detect_teleport(e, st, now, tick)
+    if not CFG.teleport_fix then
+        return
+    end
+
+    local okp, pos = pcall(entity.get_player_position, e)
+    if not okp or not pos then
+        st.last_pos = nil
+        st.last_pos_t = nil
+        return
+    end
+    if st.last_pos ~= nil and st.last_pos_t ~= nil then
+        local ticks = math.max(1, tick - st.last_pos_t)
+        local oki, ti = pcall(globals.tickinterval)
+        if not oki or type(ti) ~= "number" or ti <= 0 then
+            ti = 1 / 64
+        end
+        local dt = ticks * ti
+        local pred = st.last_pos
+        local okv, vel = pcall(entity.get_player_velocity, e)
+        if okv and vel then
+            pred = st.last_pos + vel * dt
+        end
+        local err = (pos - pred).Magnitude
+        if err > TELEPORT_MARGIN then
+            st.tele_count = (st.tele_count or 0) + 1
+            local hold = math.min(CFG.teleport_hold * math.min(st.tele_count, 3), TELEPORT_MAX_HOLD)
+            st.tele_until = now + hold
+            st.good = nil
+            st.bans = {}
+            st.brute = 1
+            st.jit = new_jitter_state()
+            st.last_twist_t = -1
+            pcall(rage.reset_resolver_state, e)
+        elseif st.tele_until ~= -1 and now >= st.tele_until then
+            st.tele_count = 0
+        end
+    end
+    st.last_pos = pos
+    st.last_pos_t = tick
+end
+
+local function update_target(e, st, now, tick)
+    local anim = entity.get_anim_state(e)
+    if not anim then
+        return
+    end
+    detect_teleport(e, st, now, tick)
+    local ok_tw, tw = pcall(entity.get_player_twist_deg, e)
+
+    local twist = (ok_tw and type(tw) == "number") and tw or nil
+
+    local eye = anim.eye_angles_y
+
+    local feet = anim.goal_feet_yaw or 0
+    if eye == nil then
+        return
+    end
+    if twist == nil then
+        twist = n180(eye - feet)
+    end
+    if st.last_eye ~= nil then
+        local d = n180(eye - st.last_eye)
+        if math.abs(d) >= 2 then
+            local dir = sgn(d)
+            if st.last_dir ~= 0 and dir ~= st.last_dir and (tick - st.last_dir_t) <= 3 then
+                st.jitter_until = tick + 30
+            end
+            st.last_dir, st.last_dir_t = dir, tick
+        end
+    end
+    st.last_eye = eye
+
+    local jitter = tick <= st.jitter_until
+    st.side = twist > 0 and -1 or 1
+
+    local base = clamp(-twist, -86, 86)
+    CN = 0
+    if st.good ~= nil and (now - st.good_t) < CFG.good_memory then
+        cand(st.good)
+    end
+    cand(base)
+    if math.abs(base) >= 10 then
+        cand(-base)
+    end
+    cand(st.side * 86)
+    cand(-st.side * 86)
+    cand(0)
+    cand(st.side * 58)
+    cand(-st.side * 58)
+    for k = 0, #BRUTE - 1 do
+        cand(BRUTE[((st.brute - 1 + k) % #BRUTE) + 1])
+    end
+
+    local occluded = CFG.occ_fix and now < st.occl_until
+    if CFG.teleport_fix and now < st.tele_until then
+        p_bool(e, st, "Force body yaw", "body", false)
+        p_bool(e, st, "Force pitch", "fp", false)
+        p_str(e, st, "Override prefer body aim", "baim", "Force")
+        p_str(e, st, "Override safe point", "safe", "Force")
+        st.off = 0
+        return
+    end
+
+    local chosen = nil
+
+    local jit_choice, jit_safe = nil, false
+    if CFG.jitter_fix then
+        jit_choice, jit_safe = jitter_choose(st, now, tick)
+    end
+    if jit_choice ~= nil then
+        chosen = jit_choice
+    end
+    if chosen == nil then
+        chosen = CAND[1]
+        for i = 1, CN do
+            if not is_banned(st, CAND[i], now) then
+                chosen = CAND[i]
+                break
+            end
+        end
+    end
+    if jitter and not occluded and jit_choice == nil then
+        local a, b = base, -base
+        if math.abs(a) < 10 then
+            a, b = st.side * 58, -st.side * 58
+        end
+        local pick = (math.floor(tick / 2) % 2 == 0) and a or b
+        pick = clamp(math.floor(n180(pick) + 0.5), -86, 86)
+        if not is_banned(st, pick, now) then
+            chosen = pick
+        end
+    end
+
+    local ext = nil
+    if CFG.extended_angles and not occluded then
+        if
+            st.good ~= nil and math.abs(st.good) > EXT_LIMIT and (now - st.good_t) < CFG.good_memory and
+                not is_banned(st, st.good, now)
+         then
+            ext = st.good
+        elseif st.misses >= CFG.extended_after and jit_choice == nil then
+            local start = st.misses - CFG.extended_after
+            for k = 0, #EXT_BRUTE - 1 do
+                local o = EXT_BRUTE[((start + k) % #EXT_BRUTE) + 1]
+                if not is_banned(st, o, now) then
+                    ext = o
+                    break
+                end
+            end
+        end
+    end
+    if ext ~= nil then
+        chosen = ext
+    end
+    st.off = chosen
+    local fake_pitch = nil
+    if CFG.pitch_fix then
+        local okp, p = pcall(entity.get_player_angles_deg, e)
+        if okp and type(p) == "number" then
+            if p >= 45 then
+                fake_pitch = 89
+            elseif p <= -45 then
+                fake_pitch = -89
+            end
+        end
+    end
+    if ext == nil and st.applied.extyaw ~= nil then
+        pcall(plist.reset, e)
+        st.applied = {}
+    end
+    p_bool(e, st, "Force body yaw", "body", true)
+    if ext ~= nil then
+        local abs_yaw = n180(eye + ext)
+        local prev = st.applied.extyaw
+        if prev == nil or math.abs(n180(prev - abs_yaw)) > CFG.angle_eps then
+            st.applied.extyaw = abs_yaw
+            pcall(plist.set, e, "Force body yaw value", abs_yaw)
+        end
+    else
+        p_num(e, st, "Override yaw offset", "off", chosen, CFG.angle_eps)
+    end
+    if fake_pitch ~= nil then
+        p_bool(e, st, "Force pitch", "fp", true)
+        p_num(e, st, "Force pitch value", "fpv", fake_pitch)
+    else
+        p_bool(e, st, "Force pitch", "fp", false)
+    end
+    local baim = CFG.baim_after > 0 and st.misses >= CFG.baim_after
+    local safe = occluded or jit_safe or (CFG.safe_on_miss and CFG.baim_after > 0 and st.misses >= CFG.baim_after + 1)
+    p_str(e, st, "Override prefer body aim", "baim", baim and "Force" or "-")
+    p_str(e, st, "Override safe point", "safe", safe and "Force" or "-")
+end
+
+local next_sweep = 0
+
+local sweep_active = false
+
+local enemy_cache, enemy_cache_t = {}, -1
+
+local enemy_keys = {}
+
+local by_slot = {}
+
+local function refresh_enemies(now)
+    local ok, list = pcall(entity.get_enemies)
+    if not ok or type(list) ~= "table" then
+        return
+    end
+    enemy_cache = list
+    for k in pairs(by_slot) do
+        by_slot[k] = nil
+    end
+
+    local n = #list
+    for i = #enemy_keys, n + 1, -1 do
+        enemy_keys[i] = nil
+    end
+    for i = 1, n do
+        local k = key_of(list[i])
+        enemy_keys[i] = k
+        if k then
+            by_slot[k] = list[i]
+        end
+    end
+    enemy_cache_t = now
+end
+
+local active = {}
+
+local function reset_all()
+    if sweep_active then
+        pcall(plist.reset_all)
+        for _, st in pairs(S) do
+            st.applied = {}
+        end
+        sweep_active = false
+    end
+    for k in pairs(active) do
+        active[k] = nil
+    end
+end
+
+local function is_alive(e)
+    if not e then
+        return false
+    end
+
+    local ok, alive = pcall(entity.is_alive, e)
+    return ok and alive
+end
+
+local pick_t = -1
+
+local pick_near, pick_any = nil, nil
+
+local function update_picks(now, ttl)
+    if now - pick_t < (ttl or 0.15) then
+        return
+    end
+    pick_t = now
+    pick_near, pick_any = nil, nil
+
+    local ok, sw, sh = pcall(render.screen_size)
+    if not (ok and type(sw) == "number" and type(sh) == "number") then
+        return
+    end
+
+    local cx, cy = sw * 0.5, sh * 0.5
+
+    local limit = math.min(sw, sh) * 0.35
+
+    local limit2 = limit * limit
+
+    local near_d, any_d
+    for i = 1, #enemy_cache do
+        local e = enemy_cache[i]
+        if is_alive(e) then
+            local okp, pos = pcall(entity.get_player_position, e)
+            if okp and pos then
+                local okw, x, y, on = pcall(render.world_to_screen, pos)
+                if okw and on and type(x) == "number" and type(y) == "number" then
+                    local dx, dy = x - cx, y - cy
+                    local d = dx * dx + dy * dy
+                    if any_d == nil or d < any_d then
+                        pick_any, any_d = e, d
+                    end
+                    if d < limit2 and (near_d == nil or d < near_d) then
+                        pick_near, near_d = e, d
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function mark_active(p, now)
+    if not p then
+        return
+    end
+
+    local key = key_of(p)
+    if key then
+        active[key] = {p = p, expires = now + CFG.keep_target}
+    end
+end
+
+local function sweep_target_only(now, tick)
+    if now - enemy_cache_t > 0.25 then
+        refresh_enemies(now)
+    end
+
+    local ok, tgt = pcall(rage.get_target)
+    if ok then
+        if type(tgt) == "table" then
+            local p = tgt.player
+            if not p and tgt.slot ~= nil then
+                p = by_slot[tgt.slot]
+            end
+            if p then
+                mark_active(p, now)
+            end
+        end
+    else
+        update_picks(now, 0.15)
+        mark_active(pick_near, now)
+    end
+    for key, a in pairs(active) do
+        if now >= a.expires or not is_alive(a.p) then
+            clear_target(a.p, get_state(key))
+            active[key] = nil
+        else
+            pcall(update_target, a.p, get_state(key), now, tick)
+        end
+    end
+    return true
+end
+
+local next_jit_analyse = 0
+
+local function jitter_sample()
+    if not (CFG.enabled and CFG.jitter_fix) then
+        return
+    end
+
+    local now = globals.realtime()
+
+    local tick = globals.tickcount()
+    if now - enemy_cache_t > 0.25 then
+        refresh_enemies(now)
+    end
+
+    local analyse = now >= next_jit_analyse
+    if analyse then
+        next_jit_analyse = now + 0.06
+    end
+
+    local only_active = CFG.low_impact
+    if only_active and next(active) == nil then
+        return
+    end
+    for i = 1, #enemy_cache do
+        local e = enemy_cache[i]
+        if is_alive(e) then
+            local key = enemy_keys[i]
+            if key and (not only_active or active[key]) then
+                local st = get_state(key)
+                if st.last_twist_t ~= tick then
+                    local ok, tw = pcall(entity.get_player_twist_deg, e)
+                    if ok and type(tw) == "number" then
+                        st.last_twist_t = tick
+                        st.last_twist = tw
+                        jitter_push(st.jit, tick, tw)
+                        if analyse then
+                            jitter_analyse(st.jit, tick)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function resolver_tick()
+    if not CFG.enabled then
+        reset_all()
+        return
+    end
+
+    local now = globals.realtime()
+    if now < next_sweep then
+        if next_sweep - now > 2 then
+            next_sweep = now
+        end
+        return
+    end
+
+    local hz = clamp(CFG.hz, 4, 32)
+    next_sweep = now + (1 / hz)
+    sweep_active = true
+
+    local tick = globals.tickcount()
+    if CFG.low_impact and sweep_target_only(now, tick) then
+        return
+    end
+    if now - enemy_cache_t > 0.25 then
+        refresh_enemies(now)
+    end
+
+    local enemies = enemy_cache
+    if #enemies == 0 then
+        return
+    end
+
+    local lp = nil
+    if CFG.max_dist > 0 then
+        local okp, p = pcall(entity.get_local_player)
+        if okp then
+            lp = p
+        end
+    end
+
+    local lp_pos = nil
+    if lp then
+        local okp, pos = pcall(entity.get_player_position, lp)
+        if okp then
+            lp_pos = pos
+        end
+    end
+    for i = 1, #enemies do
+        local e = enemies[i]
+        local key = enemy_keys[i]
+        if key then
+            local st = get_state(key)
+            if is_alive(e) then
+                st.seen = true
+                local resolve = true
+                if CFG.max_dist > 0 and lp_pos then
+                    local okp, pos = pcall(entity.get_player_position, e)
+                    if okp and pos and (pos - lp_pos).Magnitude > CFG.max_dist then
+                        resolve = false
+                    end
+                end
+                if resolve then
+                    pcall(update_target, e, st, now, tick)
+                else
+                    clear_target(e, st)
+                end
+            elseif st.seen then
+                clear_target(e, st)
+                st.seen = false
+                st.misses, st.streak = 0, 0
+                st.jitter_until = -1
+                st.last_eye = nil
+                st.last_dir = 0
+                st.occl_until = -1
+                st.occl_count = 0
+                st.last_pos = nil
+                st.last_pos_t = nil
+                st.tele_until = -1
+                st.tele_count = 0
+                st.jit = new_jitter_state()
+                st.last_twist = 0
+                st.last_twist_t = -1
+            end
+        end
+    end
+    for key, a in pairs(active) do
+        if not is_alive(a.p) then
+            clear_target(a.p, get_state(key))
+            active[key] = nil
+        end
+    end
+end
+
+local RecentlyHit = {}
+
+local function on_fire(e)
+    if not e or not e.target then
+        return
+    end
+
+    local key = key_of(e.target)
+    if not key then
+        return
+    end
+
+    local st = get_state(key)
+    st.shot_off = st.off
+    st.shot_side = (st.jit and st.jit.jittering) and st.jit.pred_side or 0
+    if CFG.low_impact then
+        local p = by_slot[key]
+        if p then
+            active[key] = {p = p, expires = globals.realtime() + CFG.keep_target}
+        end
+    end
+end
+
+local function on_hit(e)
+    if not e or not e.target then
+        return
+    end
+    if TrashTalk.enabled then
+        if type(e.health_remaining) == "number" and e.health_remaining <= 0 then
+            trash_say()
+        else
+            local rp = e.target
+            if type(rp) == "number" then
+                rp = by_slot[rp]
+            end
+            local tk = key_of(e.target)
+            if tk ~= nil and rp then
+                RecentlyHit[tk] = {p = rp, t = globals.realtime()}
+            end
+        end
+    end
+
+    local key = key_of(e.target)
+
+    local st = get_state(key)
+    st.hits = st.hits + 1
+    st.misses = 0
+    st.streak = 0
+    st.occl_until = -1
+    st.occl_count = 0
+    st.tele_count = 0
+
+    local off = st.shot_off
+    st.good = off
+    st.good_t = globals.realtime()
+    st.bans[off] = nil
+
+    local sd = st.shot_side or 0
+    if CFG.jitter_fix and st.jit and st.jit.jittering and sd ~= 0 then
+        st.jit.side_hit[sd] = {off = off, t = globals.realtime()}
+        st.jit.side_bans[sd] = {}
+    end
+end
+
+local function on_miss(e)
+    if not e or not e.target then
+        return
+    end
+
+    local st = get_state(key_of(e.target))
+
+    local now = globals.realtime()
+
+    local off = st.shot_off
+    if CFG.occ_fix and e.reason == "occlusion" then
+        st.occl_count = st.occl_count + 1
+        local hold = CFG.occ_hold * math.min(st.occl_count, 3)
+        st.occl_until = now + hold
+        st.bans[off] = nil
+        if st.good == off then
+            st.good_t = now
+        end
+        return
+    end
+    if CFG.teleport_fix and now < st.tele_until then
+        return
+    end
+    if e.reason ~= nil and e.reason ~= "resolver" then
+        return
+    end
+    st.occl_until = -1
+    st.occl_count = 0
+
+    local jit_side = (CFG.jitter_fix and st.jit and st.jit.jittering and st.shot_side) or 0
+    if jit_side ~= 0 then
+        st.jit.side_bans[jit_side][off] = now + CFG.ban_time
+        local h = st.jit.side_hit[jit_side]
+        if h and h.off == off then
+            st.jit.side_hit[jit_side] = nil
+        end
+    else
+        st.bans[off] = now + CFG.ban_time
+    end
+    st.misses = st.misses + 1
+    st.streak = st.streak + 1
+    st.brute = (st.brute % #BRUTE) + 1
+    if st.good == off then
+        st.good = nil
+    end
+end
+
+local next_trash = 0
+
+local function trash_tick()
+    if not TrashTalk.enabled then
+        return
+    end
+
+    local now = globals.realtime()
+    if now < next_trash then
+        return
+    end
+    next_trash = now + 0.25
+    for key, rec in pairs(RecentlyHit) do
+        if now - rec.t > 3.0 or not rec.p then
+            RecentlyHit[key] = nil
+        else
+            local ok, health = pcall(entity.get_player_health, rec.p)
+            local dead = (ok and type(health) == "number" and health <= 0) or not is_alive(rec.p)
+            if dead then
+                RecentlyHit[key] = nil
+                trash_say()
+                break
+            end
+        end
+    end
+end
+
+local CLANTAG_TEXT = "angelsolver"
+
+local CLANTAG_STEP = 0.30
+
+local CLANTAG_FRAMES = {}
+do
+    for i = 1, #CLANTAG_TEXT do
+        CLANTAG_FRAMES[#CLANTAG_FRAMES + 1] = CLANTAG_TEXT:sub(1, i)
+    end
+    for _ = 1, 4 do
+        CLANTAG_FRAMES[#CLANTAG_FRAMES + 1] = CLANTAG_TEXT
+    end
+    for i = #CLANTAG_TEXT - 1, 1, -1 do
+        CLANTAG_FRAMES[#CLANTAG_FRAMES + 1] = CLANTAG_TEXT:sub(1, i)
+    end
+    CLANTAG_FRAMES[#CLANTAG_FRAMES + 1] = "|"
+end
+
+local clantag_owned = false
+
+local clantag_last_frame = nil
+
+local clantag_last_push = 0
+
+local function clantag_push(text)
+    if
+        pcall(
+            function()
+                clantag.set(text)
+            end
+        )
+     then
+        return true
+    end
+
+    if
+        pcall(
+            function()
+                client.set_clantag(text)
+            end
+        )
+     then
+        return true
+    end
+
+    if
+        pcall(
+            function()
+                set_clantag(text)
+            end
+        )
+     then
+        return true
+    end
+    return false
+end
+
+local function apply_clantag()
+    clantag_last_frame = nil
+    clantag_last_push = 0
+    if not CFG.clantag_on then
+        if clantag_owned then
+            if
+                not pcall(
+                    function()
+                        clantag.reset()
+                    end
+                )
+             then
+                if
+                    not pcall(
+                        function()
+                            client.reset_clantag()
+                        end
+                    )
+                 then
+                    pcall(
+                        function()
+                            reset_clantag()
+                        end
+                    )
+                end
+            end
+            clantag_owned = false
+        end
+    end
+end
+
+local function clantag_tick()
+    if not CFG.clantag_on then
+        return
+    end
+
+    local ok_t, now = pcall(globals.realtime)
+    if not ok_t or type(now) ~= "number" then
+        return
+    end
+
+    local step = math.floor(now / CLANTAG_STEP) % #CLANTAG_FRAMES
+
+    local frame = CLANTAG_FRAMES[step + 1]
+    if frame ~= clantag_last_frame or (now - clantag_last_push) > 2 then
+        if clantag_push(frame) then
+            clantag_owned = true
+            clantag_last_frame = frame
+            clantag_last_push = now
+        end
+    end
+end
+
+local ForceShoot = {
+    enabled = CFG.force_shoot_enabled,
+    key = "Space",
+    active = false
+}
+
+local fs_applied = false
+
+local FORCE_SHOOT_HITBOXES = {"head", "chest", "pelvis"}
+
+local function apply_force_shoot()
+    pcall(rage.override_hitchance, 100)
+    for i = 1, #FORCE_SHOOT_HITBOXES do
+        pcall(rage.override_hitbox_hitchance, FORCE_SHOOT_HITBOXES[i], 100)
+    end
+end
+
+local function force_shoot_held()
+    if not ForceShoot.enabled then
+        return false
+    end
+
+    local ok, down = pcall(input.is_key_down, ForceShoot.key)
+    return ok and down == true
+end
+
+local function force_shoot_tick()
+    local held = force_shoot_held()
+    if held and not ForceShoot.active then
+        ForceShoot.active = true
+    elseif not held and ForceShoot.active then
+        pcall(rage.reset)
+        ForceShoot.active = false
+        fs_applied = false
+    end
+    if ForceShoot.active and not fs_applied then
+        apply_force_shoot()
+        fs_applied = true
+    end
+end
+
+local aa_applied = false
+
+local aa_next_tick = 0
+
+local aa_inv = false
+
+local aa_inv_t = 0
+
+local aa_fl_on = false
+
+local aa_fl_next = 0
+
+local mod_active = false
+
+local rd_active = false
+
+local lf_active = false
+
+local jit_alt = 1
+
+local spin_yaw = 0
+
+local spin_dir = 1
+
+local function aa_restore()
+    if aa_applied then
+        pcall(aa.reset)
+    end
+    aa_applied = false
+    mod_active, rd_active, lf_active = false, false, false
+    aa_next_tick = 0
+    aa_fl_on, aa_fl_next = false, 0
+end
+
+local lc_last_pos = nil
+
+local lc_prev_choked = 0
+
+local LC_HARD_DIST = 64
+
+local function lc_tick(lp, now)
+    local okp, pos = pcall(entity.get_player_position, lp)
+    if not okp or not pos then
+        return
+    end
+
+    local okc, choked = pcall(aa.get_choked_ticks)
+    if not okc or type(choked) ~= "number" then
+        return
+    end
+    if choked < lc_prev_choked or lc_last_pos == nil then
+        lc_last_pos = pos
+    end
+    lc_prev_choked = choked
+
+    local okt, tgt = pcall(rage.get_target)
+    if okt and tgt ~= nil then
+        return
+    end
+
+    local dist = (pos - lc_last_pos).Magnitude
+    if choked >= 13 or (choked >= 2 and dist >= LC_HARD_DIST) then
+        if dist < 0.5 then
+            local okd, ch = pcall(rage.is_double_tap_charged)
+            if okd and ch == true then
+                pcall(rage.shift_ticks)
+            end
+        end
+        pcall(aa.force_teleport)
+        lc_last_pos, lc_prev_choked = pos, 0
+    end
+end
+
+local function aa_tick()
+    if not CFG.aa_on then
+        if aa_applied then
+            aa_restore()
+        end
+        return
+    end
+
+    local now = globals.realtime()
+    if aa_applied and CFG.aa_break_lc then
+        local lp0 = entity.get_local_player()
+        if lp0 and is_alive(lp0) then
+            pcall(lc_tick, lp0, now)
+        end
+    end
+    if now < aa_next_tick then
+        return
+    end
+    aa_next_tick = now + 0.03
+
+    local lp = entity.get_local_player()
+    if not lp or not is_alive(lp) then
+        aa_restore()
+        return
+    end
+    if not aa_applied then
+        pcall(aa.override_body_yaw, true)
+        pcall(aa.override_desync_limits, 86, 86)
+        pcall(aa.override_fake_lag, true)
+        pcall(aa.override_fake_lag_limit, CFG.aa_break_lc and 14 or 10)
+        pcall(aa.override_fake_lag_variability, CFG.aa_break_lc and 0 or 25)
+        if CFG.aa_lean then
+            pcall(aa.override_extended_angles_enabled, true)
+            pcall(aa.override_extended_angles, 100)
+        end
+        aa_applied = true
+        lc_last_pos, lc_prev_choked = nil, 0
+    end
+
+    local flip = 0.1 + math.random() * 0.2
+    if now - aa_inv_t > flip then
+        aa_inv = not aa_inv
+        aa_inv_t = now
+        pcall(aa.override_inverter, aa_inv)
+    end
+end
+
+local function yaw_modifier(tick, baseYaw)
+    local out = 0
+    if CFG.yaw_spin then
+        local r = clamp(CFG.spin_random, 0, 100) / 100
+        local speed = CFG.spin_speed * (1 + (math.random() * 2 - 1) * 0.6 * r)
+        if r > 0 then
+            if math.random() < 0.05 * r then
+                spin_dir = -spin_dir
+            end
+            if math.random() < 0.03 * r then
+                spin_yaw = spin_yaw + (math.random() * 2 - 1) * 180
+            end
+        end
+        spin_yaw = n180(spin_yaw + spin_dir * speed)
+        out = out + spin_yaw
+    end
+    if CFG.yaw_jitter then
+        local rng = clamp(CFG.jitter_range, 0, 180)
+        if CFG.jitter_random then
+            out = out + (math.random() * 2 - 1) * rng
+        else
+            jit_alt = -jit_alt
+            out = out + jit_alt * rng
+        end
+    end
+    return n180(out)
+end
+
+local function aa_extra_tick()
+    if not aa_applied then
+        return
+    end
+
+    local now = globals.realtime()
+    if CFG.yaw_spin or CFG.yaw_jitter then
+        if not mod_active then
+            spin_yaw, spin_dir = math.random(-180, 180), (math.random() < 0.5) and 1 or -1
+            pcall(aa.override_yaw_modifier, yaw_modifier)
+            mod_active = true
+        end
+    elseif mod_active then
+        pcall(aa.override_yaw_modifier, "Disabled")
+        mod_active = false
+    end
+    if CFG.fast_flip and not rd_active then
+        aa_inv = not aa_inv
+        aa_inv_t = now
+        pcall(aa.override_inverter, aa_inv)
+    end
+    if CFG.rand_desync then
+        pcall(aa.override_desync, math.random(-86, 86), math.random(-86, 86))
+        rd_active = true
+    elseif rd_active then
+        pcall(aa.override_desync_limits, 86, 86)
+        pcall(aa.override_inverter, aa_inv)
+        rd_active = false
+    end
+    if CFG.lean_flip and CFG.aa_lean then
+        local mag = 60 + math.random() * 40
+        pcall(aa.override_extended_angles, aa_inv and mag or -mag)
+        lf_active = true
+    elseif lf_active then
+        pcall(aa.override_extended_angles, 100)
+        lf_active = false
+    end
+end
+local Indicator = {
+    enabled = CFG.indicators_enabled,
+    target = nil,
+    target_off = 0,
+    target_lby = 0,
+    target_twist = 0,
+    force_active = false,
+    next_update = 0
+}
+local COL_NAME = Color3.fromRGB(255, 255, 255)
+local COL_DES = Color3.fromRGB(100, 200, 255)
+local COL_FEET = Color3.fromRGB(180, 180, 200)
+local COL_IDLE = Color3.fromRGB(140, 140, 150)
+local COL_IDLE2 = Color3.fromRGB(100, 100, 112)
+local COL_FS_ON = Color3.fromRGB(255, 70, 70)
+local COL_FS_RD = Color3.fromRGB(100, 220, 120)
+local COL_FS_OFF = Color3.fromRGB(140, 140, 150)
+local HUD_SIZE, HUD_LINE_H = 14, 16
+Indicator.lines = {"[NO TARGET]", "body desync: --", "feet: -- | twist: --", ""}
+Indicator.cols = {COL_IDLE, COL_IDLE2, COL_IDLE2, COL_FS_RD}
+Indicator.cx, Indicator.cy = nil, nil
+local HUD = {objs = {}, last = {}, lastcol = {}, ready = false, vis = nil, px = nil, py = nil, centered = false}
+if type(_G.__angelsolver_hud) == "table" then
+    for _, o in pairs(_G.__angelsolver_hud) do
+        pcall(
+            function()
+                o:Remove()
+            end
+        )
+    end
+end
+_G.__angelsolver_hud = {}
+local function hud_create()
+    local created = 0
+    for i = 1, 4 do
+        local ok =
+            pcall(
+            function()
+                local o = Drawing.new("Text")
+                pcall(
+                    function()
+                        o.Text = ""
+                    end
+                )
+
+                pcall(
+                    function()
+                        o.Size = HUD_SIZE
+                    end
+                )
+
+                pcall(
+                    function()
+                        o.Outline = true
+                    end
+                )
+
+                pcall(
+                    function()
+                        o.Color = COL_IDLE
+                    end
+                )
+
+                pcall(
+                    function()
+                        o.Position = Vector2.new(0, 0)
+                    end
+                )
+
+                pcall(
+                    function()
+                        o.Visible = false
+                    end
+                )
+
+                if
+                    pcall(
+                        function()
+                            o.Center = true
+                        end
+                    )
+                 then
+                    HUD.centered = true
+                end
+                HUD.objs[i] = o
+                _G.__angelsolver_hud[i] = o
+            end
+        )
+        if ok and HUD.objs[i] then
+            created = created + 1
+        end
+    end
+    HUD.ready = created == 4
+end
+hud_create()
+local function hud_remove()
+    for i = #HUD.objs, 1, -1 do
+        pcall(
+            function()
+                HUD.objs[i]:Remove()
+            end
+        )
+        HUD.objs[i] = nil
+    end
+    HUD.ready = false
+end
+
+local last_target, cached_name = nil, "target"
+
+local function update_indicator_data()
+    Indicator.force_active = ForceShoot.active == true
+    if not Indicator.enabled then
+        return
+    end
+
+    local okS, sw, sh = pcall(render.screen_size)
+    if okS and type(sw) == "number" and type(sh) == "number" then
+        Indicator.cx = sw * 0.5
+        Indicator.cy = sh * 0.5 + 40
+    end
+
+    local tgt = nil
+
+    local ok_t, t = pcall(rage.get_target)
+    if ok_t and type(t) == "table" and t.player then
+        tgt = t.player
+    end
+    if not tgt then
+        update_picks(globals.realtime(), 0.15)
+        tgt = pick_any
+    end
+
+    local L, C = Indicator.lines, Indicator.cols
+    if tgt then
+        if tgt ~= last_target then
+            last_target = tgt
+            cached_name = "target"
+            local okn, info = pcall(entity.get_info, tgt)
+            if okn and info and info.name then
+                cached_name = tostring(info.name)
+            end
+        end
+        local key = key_of(tgt)
+        local off = 0
+        if key then
+            off = get_state(key).off or 0
+        end
+        local okl, lby = pcall(entity.get_player_lby_deg, tgt)
+        local okw, tw = pcall(entity.get_player_twist_deg, tgt)
+        lby = (okl and type(lby) == "number") and lby or 0
+        tw = (okw and type(tw) == "number") and tw or 0
+        L[1] = "[" .. cached_name .. "]"
+        C[1] = COL_NAME
+        L[2] = string.format("body desync: %+.0f", off)
+        C[2] = COL_DES
+        L[3] = string.format("feet: %.0f | twist: %+.0f", lby, tw)
+        C[3] = COL_FEET
+    else
+        last_target = nil
+        L[1] = "[NO TARGET]"
+        C[1] = COL_IDLE
+        L[2] = "body desync: --"
+        C[2] = COL_IDLE2
+        L[3] = "feet: -- | twist: --"
+        C[3] = COL_IDLE2
+    end
+    if not ForceShoot.enabled then
+        L[4] = "FORCE SHOOT: off"
+        C[4] = COL_FS_OFF
+    elseif ForceShoot.active then
+        L[4] = "FORCE SHOOT: ACTIVE"
+        C[4] = COL_FS_ON
+    else
+        L[4] = "FORCE SHOOT: ready (SPACE)"
+        C[4] = COL_FS_RD
+    end
+end
+
+local function indicators_tick()
+    if not Indicator.enabled then
+        return
+    end
+
+    local now = globals.realtime()
+    if now < Indicator.next_update then
+        return
+    end
+    Indicator.next_update = now + 0.05
+    pcall(update_indicator_data)
+end
+
+local function indicators_paint()
+    if not is_current_instance() then
+        return
+    end
+    if not HUD.ready then
+        return
+    end
+
+    local want = (Indicator.enabled and Indicator.cx ~= nil) and true or false
+    if want ~= HUD.vis then
+        HUD.vis = want
+        for i = 1, 4 do
+            HUD.objs[i].Visible = want
+        end
+        if want then
+            HUD.last = {}
+            HUD.lastcol = {}
+            HUD.px = nil
+        end
+    end
+    if not want then
+        return
+    end
+
+    local cx, cy = Indicator.cx, Indicator.cy
+    if cx ~= HUD.px or cy ~= HUD.py then
+        HUD.px, HUD.py = cx, cy
+        local x = HUD.centered and cx or (cx - 90)
+        for i = 1, 4 do
+            HUD.objs[i].Position = Vector2.new(x, cy + (i - 1) * HUD_LINE_H)
+        end
+    end
+
+    local L, C = Indicator.lines, Indicator.cols
+    for i = 1, 4 do
+        local o = HUD.objs[i]
+        local str = L[i]
+        if HUD.last[i] ~= str then
+            HUD.last[i] = str
+            o.Text = str
+        end
+        local col = C[i]
+        if HUD.lastcol[i] ~= col then
+            HUD.lastcol[i] = col
+            o.Color = col
+        end
+    end
+end
+
+local tab = menu.new_tab("angelsolver", "rbxassetid://10734975692")
+
+local sec_cfg = tab:new_section("Config", "Left")
+
+local sec_res = tab:new_section("angelsolver", "Left")
+
+local sec_aa = tab:new_section("antiaim", "Left")
+
+local sec_ind = tab:new_section("Indicators", "Right")
+
+local sec_force = tab:new_section("Force Shoot", "Right")
+
+local sec_chat = tab:new_section("Trash Talk", "Right")
+
+local sec_clantag = tab:new_section("Clantag", "Right")
+
+local ui_aa_lc, ui_aa_lean, ui_spin, ui_spin_speed, ui_spin_rand
+
+local ui_fastflip, ui_randdes, ui_leanflip, ui_yjit, ui_jrange, ui_jrand
+
+local ui_on, ui_hz, ui_low, ui_baim, ui_safe, ui_pitch, ui_occ, ui_dist, ui_jitter, ui_tp, ui_ext
+
+local ui_aa_on
+
+local ui_trash
+
+local ui_force_enable
+
+local ui_ind_enable
+
+local ui_clantag
+
+local ui_cfg_hash = sec_cfg:new_textbox("Config Hash", "Paste hash here", "")
+
+local function cfg_split(raw)
+    local parts, pos = {}, 1
+    while true do
+        local i = string.find(raw, "|", pos, true)
+        if not i then
+            parts[#parts + 1] = string.sub(raw, pos)
+            break
+        end
+        parts[#parts + 1] = string.sub(raw, pos, i - 1)
+        pos = i + 1
+    end
+    return parts
+end
+
+local ui_cfg_save =
+    sec_cfg:new_button(
+    "Generate & Save Hash",
+    function()
+        local f = function(v)
+            if type(v) == "boolean" then
+                return v and "1" or "0"
+            end
+            if v == nil then
+                return ""
+            end
+            return tostring(v)
+        end
+
+        local data = {
+            f(CFG.enabled),
+            f(CFG.hz),
+            f(CFG.low_impact),
+            f(CFG.keep_target),
+            f(CFG.angle_eps),
+            f(CFG.baim_after),
+            f(CFG.safe_on_miss),
+            f(CFG.pitch_fix),
+            f(CFG.max_dist),
+            f(CFG.good_memory),
+            f(CFG.ban_time),
+            f(CFG.occ_fix),
+            f(CFG.occ_hold),
+            f(CFG.aa_on),
+            f(TrashTalk.enabled),
+            f(CFG.jitter_fix),
+            f(CFG.force_shoot_enabled),
+            "Space",
+            f(CFG.indicators_enabled),
+            f(CFG.clantag_on),
+            "angelsolver",
+            f(CFG.teleport_fix),
+            f(CFG.teleport_hold),
+            f(CFG.extended_angles),
+            "0",
+            "0.6",
+            "Fake Flick",
+            "90",
+            f(CFG.aa_break_lc),
+            "1",
+            f(CFG.aa_lean),
+            "8",
+            "0",
+            "0",
+            "0",
+            "2",
+            f(CFG.yaw_spin),
+            f(CFG.spin_speed),
+            f(CFG.spin_random),
+            f(CFG.fast_flip),
+            f(CFG.rand_desync),
+            f(CFG.lean_flip),
+            f(CFG.yaw_jitter),
+            f(CFG.jitter_range),
+            f(CFG.jitter_random)
+        }
+        ui_cfg_hash:set(table.concat(data, "|"), true)
+        notify("Config", "Hash generated & saved to box!", 3, true)
+    end
+)
+
+local ui_cfg_load =
+    sec_cfg:new_button(
+    "Load From Hash",
+    function()
+        local raw = ui_cfg_hash:get()
+        if type(raw) ~= "string" then
+            raw = ""
+        end
+        raw = raw:match("^%s*(.-)%s*$")
+        if raw == "" or raw == "Paste hash here" then
+            notify("Config", "Textbox is empty!", 3, false)
+            return
+        end
+
+        local parts = cfg_split(raw)
+        if #parts < 14 then
+            notify("Config", "Invalid or corrupted hash format!", 3, false)
+            return
+        end
+
+        local b = function(v)
+            return v == "1"
+        end
+
+        local n = function(v)
+            return tonumber(v) or 0
+        end
+
+        local ok, err =
+            pcall(
+            function()
+                if parts[1] then
+                    CFG.enabled = b(parts[1])
+                    if ui_on then
+                        ui_on:set(CFG.enabled, true)
+                    end
+                end
+                if parts[2] then
+                    CFG.hz = n(parts[2])
+                    if ui_hz then
+                        ui_hz:set(CFG.hz, true)
+                    end
+                end
+                if parts[3] then
+                    CFG.low_impact = b(parts[3])
+                    if ui_low then
+                        ui_low:set(CFG.low_impact, true)
+                    end
+                end
+                if parts[4] then
+                    CFG.keep_target = n(parts[4])
+                end
+                if parts[5] then
+                    CFG.angle_eps = n(parts[5])
+                end
+                if parts[6] then
+                    CFG.baim_after = n(parts[6])
+                    if ui_baim then
+                        ui_baim:set(CFG.baim_after, true)
+                    end
+                end
+                if parts[7] then
+                    CFG.safe_on_miss = b(parts[7])
+                    if ui_safe then
+                        ui_safe:set(CFG.safe_on_miss, true)
+                    end
+                end
+                if parts[8] then
+                    CFG.pitch_fix = b(parts[8])
+                    if ui_pitch then
+                        ui_pitch:set(CFG.pitch_fix, true)
+                    end
+                end
+                if parts[9] then
+                    CFG.max_dist = n(parts[9])
+                    if ui_dist then
+                        ui_dist:set(CFG.max_dist, true)
+                    end
+                end
+                if parts[10] then
+                    CFG.good_memory = n(parts[10])
+                end
+                if parts[11] then
+                    CFG.ban_time = n(parts[11])
+                end
+                if parts[12] then
+                    CFG.occ_fix = b(parts[12])
+                    if ui_occ then
+                        ui_occ:set(CFG.occ_fix, true)
+                    end
+                end
+                if parts[13] then
+                    CFG.occ_hold = n(parts[13])
+                end
+                if parts[14] then
+                    CFG.aa_on = b(parts[14])
+                    if ui_aa_on then
+                        ui_aa_on:set(CFG.aa_on, true)
+                    end
+                end
+                if parts[15] then
+                    TrashTalk.enabled = b(parts[15])
+                    if ui_trash then
+                        ui_trash:set(TrashTalk.enabled, true)
+                    end
+                end
+                if parts[16] then
+                    CFG.jitter_fix = b(parts[16])
+                    if ui_jitter then
+                        ui_jitter:set(CFG.jitter_fix, true)
+                    end
+                end
+                if parts[17] then
+                    CFG.force_shoot_enabled = b(parts[17])
+                    if ui_force_enable then
+                        ui_force_enable:set(CFG.force_shoot_enabled, true)
+                    end
+                    ForceShoot.enabled = CFG.force_shoot_enabled
+                end
+                if parts[18] and parts[18] ~= "" then
+                    ForceShoot.key = parts[18]
+                end
+                if parts[19] then
+                    CFG.indicators_enabled = b(parts[19])
+                    if ui_ind_enable then
+                        ui_ind_enable:set(CFG.indicators_enabled, true)
+                    end
+                    Indicator.enabled = CFG.indicators_enabled
+                end
+                if parts[20] then
+                    CFG.clantag_on = b(parts[20])
+                    if ui_clantag then
+                        ui_clantag:set(CFG.clantag_on, true)
+                    end
+                    apply_clantag()
+                end
+                if parts[22] then
+                    CFG.teleport_fix = b(parts[22])
+                    if ui_tp then
+                        ui_tp:set(CFG.teleport_fix, true)
+                    end
+                end
+                if parts[23] then
+                    CFG.teleport_hold = n(parts[23])
+                end
+                if parts[29] then
+                    CFG.aa_break_lc = b(parts[29])
+                    if ui_aa_lc then
+                        ui_aa_lc:set(CFG.aa_break_lc, true)
+                    end
+                    aa_restore()
+                end
+                if parts[31] then
+                    CFG.aa_lean = b(parts[31])
+                    if ui_aa_lean then
+                        ui_aa_lean:set(CFG.aa_lean, true)
+                    end
+                    aa_restore()
+                end
+                if parts[37] then
+                    CFG.yaw_spin = b(parts[37])
+                    if ui_spin then
+                        ui_spin:set(CFG.yaw_spin, true)
+                    end
+                end
+                if parts[38] then
+                    CFG.spin_speed = clamp(n(parts[38]), 1, 90)
+                    if ui_spin_speed then
+                        ui_spin_speed:set(CFG.spin_speed, true)
+                    end
+                end
+                if parts[40] then
+                    CFG.fast_flip = b(parts[40])
+                    if ui_fastflip then
+                        ui_fastflip:set(CFG.fast_flip, true)
+                    end
+                end
+                if parts[41] then
+                    CFG.rand_desync = b(parts[41])
+                    if ui_randdes then
+                        ui_randdes:set(CFG.rand_desync, true)
+                    end
+                end
+                if parts[42] then
+                    CFG.lean_flip = b(parts[42])
+                    if ui_leanflip then
+                        ui_leanflip:set(CFG.lean_flip, true)
+                    end
+                end
+                if parts[43] then
+                    CFG.yaw_jitter = b(parts[43])
+                    if ui_yjit then
+                        ui_yjit:set(CFG.yaw_jitter, true)
+                    end
+                end
+                if parts[44] then
+                    CFG.jitter_range = clamp(n(parts[44]), 0, 180)
+                    if ui_jrange then
+                        ui_jrange:set(CFG.jitter_range, true)
+                    end
+                end
+                if parts[45] then
+                    CFG.jitter_random = b(parts[45])
+                    if ui_jrand then
+                        ui_jrand:set(CFG.jitter_random, true)
+                    end
+                end
+                if parts[39] then
+                    CFG.spin_random = clamp(n(parts[39]), 0, 100)
+                    if ui_spin_rand then
+                        ui_spin_rand:set(CFG.spin_random, true)
+                    end
+                end
+                if parts[24] then
+                    CFG.extended_angles = b(parts[24])
+                    if ui_ext then
+                        ui_ext:set(CFG.extended_angles, true)
+                    end
+                end
+            end
+        )
+        if ok then
+            notify("Config", "Settings loaded successfully!", 3, true)
+        else
+            print("[angelsolver] Config load error: " .. tostring(err))
+            notify("Config", "Load failed - hash is invalid", 3, false)
+        end
+    end
+)
+ui_on = sec_res:new_toggle("Enable angelsolver", true)
+ui_hz = sec_res:new_slider("Update Rate", 4, 32, CFG.hz, 0, " Hz")
+ui_low = sec_res:new_toggle("Low Impact Mode", true)
+ui_jitter = sec_res:new_toggle("Jitter Fix", true)
+ui_baim = sec_res:new_slider("BAim After Misses", 0, 5, CFG.baim_after, 0, " misses")
+ui_safe = sec_res:new_toggle("Safe Point After Misses", true)
+ui_pitch = sec_res:new_toggle("Pitch Fix", true)
+ui_occ = sec_res:new_toggle("Occlusion Miss Fix", true)
+ui_tp = sec_res:new_toggle("DT Teleport Fix", true)
+ui_ext = sec_res:new_toggle("Extended Angles Resolver", CFG.extended_angles)
+ui_dist = sec_res:new_slider("Max Distance (0 = off)", 0, 500, 0, 0, " studs")
+ui_aa_on = sec_aa:new_toggle("Anti-Aim", CFG.aa_on)
+ui_aa_lc = sec_aa:new_toggle("Break Lag Compensation", CFG.aa_break_lc)
+ui_aa_lean = sec_aa:new_toggle("Max Body Lean (Extended)", CFG.aa_lean)
+ui_spin = sec_aa:new_toggle("Yaw Spin", CFG.yaw_spin)
+ui_spin_speed = sec_aa:new_slider("Spin Speed", 1, 90, CFG.spin_speed, 0, "°/tick")
+ui_spin_rand = sec_aa:new_slider("Spin Randomness", 0, 100, CFG.spin_random, 0, "%")
+ui_yjit = sec_aa:new_toggle("Yaw Jitter", CFG.yaw_jitter)
+ui_jrange = sec_aa:new_slider("Jitter Range", 0, 180, CFG.jitter_range, 0, "°")
+ui_jrand = sec_aa:new_toggle("Random Jitter", CFG.jitter_random)
+ui_fastflip = sec_aa:new_toggle("Fast Desync Flip", CFG.fast_flip)
+ui_randdes = sec_aa:new_toggle("Random Desync", CFG.rand_desync)
+ui_leanflip = sec_aa:new_toggle("Lean Flip", CFG.lean_flip)
+ui_ind_enable = sec_ind:new_toggle("Show Center Indicators", CFG.indicators_enabled)
+ui_force_enable = sec_force:new_toggle("Enable Force Shoot", CFG.force_shoot_enabled)
+ui_trash = sec_chat:new_toggle("Enable Trash Talk", false)
+ui_clantag = sec_clantag:new_toggle("Enable Clantag", CFG.clantag_on)
+ui_on:set_callback(
+    function(v)
+        CFG.enabled = v
+    end
+)
+
+ui_hz:set_callback(
+    function(v)
+        CFG.hz = clamp(v, 4, 32)
+    end
+)
+
+ui_low:set_callback(
+    function(v)
+        CFG.low_impact = v
+    end
+)
+
+ui_jitter:set_callback(
+    function(v)
+        CFG.jitter_fix = v
+    end
+)
+
+ui_baim:set_callback(
+    function(v)
+        CFG.baim_after = v
+    end
+)
+
+ui_safe:set_callback(
+    function(v)
+        CFG.safe_on_miss = v
+    end
+)
+
+ui_pitch:set_callback(
+    function(v)
+        CFG.pitch_fix = v
+    end
+)
+
+ui_occ:set_callback(
+    function(v)
+        CFG.occ_fix = v
+    end
+)
+
+ui_tp:set_callback(
+    function(v)
+        CFG.teleport_fix = v
+    end
+)
+
+ui_aa_lc:set_callback(
+    function(v)
+        CFG.aa_break_lc = v
+        aa_restore()
+    end
+)
+
+ui_aa_lean:set_callback(
+    function(v)
+        CFG.aa_lean = v
+        aa_restore()
+    end
+)
+
+ui_spin:set_callback(
+    function(v)
+        CFG.yaw_spin = v
+    end
+)
+
+ui_spin_speed:set_callback(
+    function(v)
+        CFG.spin_speed = clamp(v, 1, 90)
+    end
+)
+
+ui_spin_rand:set_callback(
+    function(v)
+        CFG.spin_random = clamp(v, 0, 100)
+    end
+)
+
+ui_yjit:set_callback(
+    function(v)
+        CFG.yaw_jitter = v
+    end
+)
+
+ui_jrange:set_callback(
+    function(v)
+        CFG.jitter_range = clamp(v, 0, 180)
+    end
+)
+
+ui_jrand:set_callback(
+    function(v)
+        CFG.jitter_random = v
+    end
+)
+
+ui_fastflip:set_callback(
+    function(v)
+        CFG.fast_flip = v
+    end
+)
+
+ui_randdes:set_callback(
+    function(v)
+        CFG.rand_desync = v
+    end
+)
+
+ui_leanflip:set_callback(
+    function(v)
+        CFG.lean_flip = v
+    end
+)
+
+ui_ext:set_callback(
+    function(v)
+        CFG.extended_angles = v
+        if not v then
+            pcall(plist.reset_all)
+        end
+    end
+)
+ui_dist:set_callback(
+    function(v)
+        CFG.max_dist = v
+    end
+)
+
+ui_aa_on:set_callback(
+    function(v)
+        CFG.aa_on = v
+    end
+)
+
+ui_trash:set_callback(
+    function(v)
+        TrashTalk.enabled = v
+    end
+)
+
+ui_clantag:set_callback(
+    function(v)
+        CFG.clantag_on = v
+        apply_clantag()
+    end
+)
+ui_ind_enable:set_callback(
+    function(v)
+        CFG.indicators_enabled = v
+        Indicator.enabled = v
+    end
+)
+ui_force_enable:set_callback(
+    function(v)
+        CFG.force_shoot_enabled = v
+        ForceShoot.enabled = v
+        if not v and ForceShoot.active then
+            pcall(rage.reset)
+            ForceShoot.active = false
+            fs_applied = false
+        end
+    end
+)
+client.set_event_callback(
+    "aim_fire",
+    function(e)
+        if not is_current_instance() then
+            return
+        end
+        pcall(on_fire, e)
+    end
+)
+client.set_event_callback(
+    "aim_hit",
+    function(e)
+        if not is_current_instance() then
+            return
+        end
+        pcall(on_hit, e)
+    end
+)
+client.set_event_callback(
+    "aim_miss",
+    function(e)
+        if not is_current_instance() then
+            return
+        end
+        pcall(on_miss, e)
+    end
+)
+client.set_event_callback(
+    "paint",
+    function(dt)
+        pcall(indicators_paint)
+    end
+)
+events.on_tick(
+    function()
+        if not is_current_instance() then
+            return
+        end
+        pcall(force_shoot_tick)
+        pcall(jitter_sample)
+        pcall(resolver_tick)
+        pcall(trash_tick)
+        pcall(clantag_tick)
+        pcall(aa_tick)
+        pcall(aa_extra_tick)
+        pcall(indicators_tick)
+    end
+)
+client.set_event_callback(
+    "shutdown",
+    function()
+        pcall(hud_remove)
+        if not is_current_instance() then
+            return
+        end
+        _G.__angelsolver_hud = {}
+        pcall(plist.reset_all)
+        pcall(aa_restore)
+        pcall(rage.reset)
+        S = {}
+        RecentlyHit = {}
+    end
+)
+print("[angelsolver] Loaded")
